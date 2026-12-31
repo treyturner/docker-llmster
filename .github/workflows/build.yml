@@ -5,68 +5,116 @@ on:
     - cron: '0 6 * * *'
   push:
     branches: [main]
-    paths-ignore:
+    paths-ignore: &ignored
       - README.md
       - .github/FUNDING.yml
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize]
-    paths-ignore:
-      - README.md
-      - .github/FUNDING.yml
+    paths-ignore: *ignored
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  queue: max
+
 jobs:
-  detect-version:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      skip: ${{ steps.check.outputs.skip }}
-    steps:
-      - name: Fetch upstream version
-        id: version
-        run: |
-          VERSION=$(curl -fsSL https://lmstudio.ai/install.sh | grep -oP 'APP_VERSION="\K[^"]+')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Check if image already exists
-        id: check
-        if: github.event_name == 'schedule'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          if docker manifest inspect "ghcr.io/${{ github.repository_owner }}/llmster:${{ steps.version.outputs.version }}" > /dev/null 2>&1; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  build:
-    needs: detect-version
-    if: needs.detect-version.outputs.skip != 'true'
+  build-and-publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    strategy:
-      matrix:
-        include:
-          - variant: canonical
-            tag-prefix: ''
-            build-args: ''
-          - variant: gateway
-            tag-prefix: gateway-
-            build-args: GATEWAY_ONLY=1
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-
-      - name: Build and push ${{ matrix.variant }}
-        uses: ./.github/actions/build-and-push
+    steps: &qualification
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          version: ${{ needs.detect-version.outputs.version }}
-          tag-prefix: ${{ matrix.tag-prefix }}
-          build-args: ${{ matrix.build-args }}
-          push: ${{ github.event_name != 'pull_request' }}
-          ghcr-token: ${{ secrets.GITHUB_TOKEN }}
-          forgejo-token: ${{ secrets.FORGEJO_REGISTRY_TOKEN }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
+      - id: detect
+        run: bash .github/release.sh >> "$GITHUB_OUTPUT"
+      - id: canonical
+        if: steps.detect.outputs.skip != 'true'
+        uses: treyturner/gha/actions/container-load@2aa5e1b499c23c066be505d4cd834d21d51a6a56
+        with:
+          tags: llmster:canonical
+          pull: true
+      - id: gateway
+        if: steps.detect.outputs.skip != 'true'
+        uses: treyturner/gha/actions/container-load@2aa5e1b499c23c066be505d4cd834d21d51a6a56
+        with:
+          tags: llmster:gateway
+          build-args: GATEWAY_ONLY=1
+          pull: true
+      - name: Check both backend layouts, authenticated API and anonymous denial
+        if: steps.detect.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+        run: |
+          bash .github/smoke.sh canonical "$VERSION"
+          bash .github/smoke.sh gateway "$VERSION"
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.detect.outputs.skip != 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.detect.outputs.skip != 'true'
+        with:
+          registry: forgejo.treyturner.info
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.FORGEJO_REGISTRY_TOKEN }}
+      - name: Publish canonical release on both registries
+        id: release_canonical
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.detect.outputs.skip != 'true'
+        uses: treyturner/gha/actions/container-push@2aa5e1b499c23c066be505d4cd834d21d51a6a56
+        with:
+          candidate-ref: llmster:canonical
+          imageid: ${{ steps.canonical.outputs.imageid }}
+          refs: |
+            ghcr.io/treyturner/llmster:${{ steps.detect.outputs.version }}
+            forgejo.treyturner.info/treyturner/llmster:${{ steps.detect.outputs.version }}
+      - name: Publish gateway release on both registries
+        id: release_gateway
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.detect.outputs.skip != 'true'
+        uses: treyturner/gha/actions/container-push@2aa5e1b499c23c066be505d4cd834d21d51a6a56
+        with:
+          candidate-ref: llmster:gateway
+          imageid: ${{ steps.gateway.outputs.imageid }}
+          refs: |
+            ghcr.io/treyturner/llmster:gateway-${{ steps.detect.outputs.version }}
+            forgejo.treyturner.info/treyturner/llmster:gateway-${{ steps.detect.outputs.version }}
+      - name: Require the tested release to still be current
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.detect.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+        run: bash .github/release.sh "$VERSION"
+      - name: Publish canonical latest on both registries
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.detect.outputs.skip != 'true'
+        uses: treyturner/gha/actions/container-push@2aa5e1b499c23c066be505d4cd834d21d51a6a56
+        with:
+          candidate-ref: llmster:canonical
+          imageid: ${{ steps.canonical.outputs.imageid }}
+          expected-digest: ${{ steps.release_canonical.outputs.digest }}
+          refs: |
+            ghcr.io/treyturner/llmster:latest
+            forgejo.treyturner.info/treyturner/llmster:latest
+      - name: Publish gateway latest on both registries
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.detect.outputs.skip != 'true'
+        uses: treyturner/gha/actions/container-push@2aa5e1b499c23c066be505d4cd834d21d51a6a56
+        with:
+          candidate-ref: llmster:gateway
+          imageid: ${{ steps.gateway.outputs.imageid }}
+          expected-digest: ${{ steps.release_gateway.outputs.digest }}
+          refs: |
+            ghcr.io/treyturner/llmster:gateway-latest
+            forgejo.treyturner.info/treyturner/llmster:gateway-latest
+
+  qualify-only:
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps: *qualification
